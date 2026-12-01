@@ -37,6 +37,21 @@ export function AppShell({ children }: { children: ReactNode }) {
       .catch(() => undefined);
   }, [publicAuthPage]);
 
+  // Sessão vencida com a página aberta: qualquer API do sistema que responda 401 leva ao login com aviso, em vez de
+  // a tela mostrar "Não autenticado". O login (/api/auth/login) fica de fora: lá 401 é senha errada.
+  useEffect(() => {
+    if (publicAuthPage) return;
+    const original = window.fetch;
+    window.fetch = async (input, init) => {
+      const response = await original(input, init);
+      const url = new URL(input instanceof Request ? input.url : String(input), window.location.href);
+      // Recarga completa de propósito: descarta o estado da tela feito com a sessão vencida.
+      // eslint-disable-next-line @next/next/no-location-assign-relative-destination
+      if (response.status === 401 && url.origin === window.location.origin && url.pathname.startsWith("/api/") && url.pathname !== "/api/auth/login") window.location.assign("/login?sessao=expirada");
+      return response;
+    };
+    return () => { window.fetch = original; };
+  }, [publicAuthPage]);
 
   const groups = useMemo(() => visibleNavigationGroups(user?.permissions ?? []), [user]);
 

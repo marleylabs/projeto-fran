@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useState, useSyncExternalStore } from "react";
 import { useRouter } from "next/navigation";
 import { Eye, EyeOff } from "lucide-react";
 import { AuthLayout } from "@/components/auth/AuthLayout";
@@ -16,6 +16,8 @@ export default function LoginPage() {
   const [showPassword, setShowPassword] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
+  // ?sessao=expirada vem do AppShell quando uma API respondeu 401 (lido só no navegador; no servidor é false).
+  const sessionExpired = useSyncExternalStore(() => () => {}, () => new URLSearchParams(window.location.search).get("sessao") === "expirada", () => false);
 
   // Erro de rede (sem resposta) cai no catch; erro de negócio vem em body.error.
   const handleSubmit = async (e: React.FormEvent) => {
@@ -49,6 +51,12 @@ export default function LoginPage() {
     <AuthLayout>
       <h1 className="text-page-title text-foreground">Entrar</h1>
       <p className="mt-1.5 text-body text-foreground-muted">Acesse a plataforma com seu e-mail corporativo e senha.</p>
+
+      {sessionExpired && !error && (
+        <FeedbackAlert status="warning" title="Sua sessão expirou" className="mt-6">
+          Entre novamente para continuar. O que não foi salvo antes de a sessão expirar precisa ser refeito.
+        </FeedbackAlert>
+      )}
 
       <form onSubmit={handleSubmit} aria-busy={loading} className="mt-8 grid gap-5">
         <Field label="E-mail" required>

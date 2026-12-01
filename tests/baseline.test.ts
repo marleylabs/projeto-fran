@@ -3141,3 +3141,17 @@ test("plano de saúde: vários PDFs entram numa fila processada um por vez, sem 
   assert.match(section, /catch \(cause\) \{ failed \+= 1; patchItem\(item\.id, \{ status: "error"/);
   assert.doesNotMatch(section, /Promise\.all\(pending/);
 });
+
+test("sessão deslizante: o uso renova os 7 dias no máximo uma vez por dia; 401 das APIs leva ao login com aviso", async () => {
+  const { renewedSessionExpiry, SESSION_DURATION_MS } = await import("../src/lib/auth/session-renewal");
+  const now = new Date("2026-11-30T12:00:00Z");
+  const hours = (value: number) => value * 60 * 60 * 1000;
+  assert.equal(renewedSessionExpiry(new Date(now.getTime() + SESSION_DURATION_MS - hours(2)), now), null); // renovada há 2h
+  assert.equal(renewedSessionExpiry(new Date(now.getTime() + SESSION_DURATION_MS - hours(25)), now)?.getTime(), now.getTime() + SESSION_DURATION_MS);
+  assert.equal(renewedSessionExpiry(new Date(now.getTime() + hours(1)), now)?.getTime(), now.getTime() + SESSION_DURATION_MS); // perto de vencer
+  const [session, shell, login] = await Promise.all(["src/lib/auth/session.ts", "src/components/AppShell.tsx", "src/app/login/page.tsx"].map((file) => readFile(file, "utf8")));
+  assert.match(session, /renewedSessionExpiry\(session\.expiresAt\)/);
+  assert.match(session, /prisma\.session\.update\(\{ where: \{ id: session\.id \}, data: \{ expiresAt: renewed \} \}\)/);
+  assert.match(shell, /response\.status === 401 && url\.origin === window\.location\.origin && url\.pathname\.startsWith\("\/api\/"\) && url\.pathname !== "\/api\/auth\/login"/);
+  assert.match(login, /Sua sessão expirou/);
+});
