@@ -1,12 +1,23 @@
 import "server-only";
+// Lançamento manual de refeições de Alimentação (rota POST /api/accounts-payable/food/manual; tela
+// /pagamentos/alimentacao). Diferente do upload, NÃO passa por revisão: as ocorrências entram já confirmadas
+// num lote próprio "Lançamentos manuais" (status READY) por competência + localidade + fornecedor + ciclo,
+// e a obrigação financeira do lote é criada/atualizada na mesma transação.
+//   - MA: colaboradores × datas (1 refeição por combinação), datas devem estar na competência e no ciclo.
+//   - PA: quantidade de refeições por colaborador (sem data) + Emissão NF individual (define a empresa do rateio).
+// Duplicidades já lançadas são ignoradas (não geram erro) e devolvidas em duplicateDetails.
 import { Prisma } from "@/generated/prisma";
 import { prisma } from "@/lib/db/prisma";
 import { createFinancialRecordInTransaction } from "@/modules/accounts-payable/server/financialRecords";
 import { FoodBatchValidationError, resolveFoodUnitPrice } from "./server";
 import { isFoodMaCycle, occurrenceBelongsToMaCycle } from "./cycles";
 import { normalizeFoodName } from "./ma-processing";
-import { buildManualFoodCombinations } from "./manual-contract";
+import { buildManualFoodCombinations, manualFoodUsesSupplierPrice } from "./manual-contract";
+import { FOOD_PA_INVOICE_REQUIRED_MESSAGE, foodPaInvoiceLabel, isFoodPaInvoiceCode } from "./invoice-company";
+import { loadFoodRateioSnapshots } from "./rateio-snapshot";
 
+// Payload já validado em formato pela rota. MA usa employeeIds/dates (ou occurredOn legado); PA usa collaborators.
+// amount vazio → usa o preço configurado do fornecedor (manualFoodUsesSupplierPrice).
 type ManualFoodInput = {
   year: number;
   month: number;
@@ -16,12 +27,21 @@ type ManualFoodInput = {
   employeeIds?: string[];
   dates?: string[];
   occurredOn?: string;
-  collaborators?: Array<{ collaboratorId: string; quantity: number }>;
+  collaborators?: Array<{ collaboratorId: string; quantity: number; invoiceEmission?: string }>;
   invoiceEmission?: string;
   amount?: string;
   userId: string;
 };
 
+/**
+ * Cria ocorrências manuais e atualiza o lote/obrigação correspondentes.
+ * Validações (todas antes de abrir a transação): colaboradores selecionados e ativos, quantidade inteira ≥1 e
+ * NF_01/NF_02 no PA, datas da competência e do ciclo no MA, fornecedor existente e valor unitário > 0.
+ * Efeitos: cria o lote manual se ainda não existir, insere as ocorrências com snapshot do rateio, reconstrói
+ * FoodAllocation do lote, atualiza grossAmount da obrigação existente ou cria uma nova.
+ * Retorna contagens de criados/duplicados, total criado (Decimal) e detalhes das duplicidades.
+ * Lança FoodBatchValidationError em qualquer violação.
+ */
 export async function addManualFoodOccurrences(input: ManualFoodInput) {
   const paItems = input.locality === "PA" ? (input.collaborators ?? []) : [];
   const ids = [
@@ -43,6 +63,13 @@ export async function addManualFoodOccurrences(input: ManualFoodInput) {
     throw new FoodBatchValidationError(
       "Informe uma quantidade inteira de refeições para cada colaborador.",
     );
+  // PA: Emissão NF individual (define a empresa do rateio). Validada aqui — antes de qualquer escrita —
+  // independentemente do select do frontend: somente NF_01/NF_02; a empresa é derivada, nunca recebida.
+  if (input.locality === "PA" && paItems.some((item) => !isFoodPaInvoiceCode(item.invoiceEmission)))
+    throw new FoodBatchValidationError(FOOD_PA_INVOICE_REQUIRED_MESSAGE);
+  const paInvoiceById = new Map(
+    paItems.map((item) => [item.collaboratorId, isFoodPaInvoiceCode(item.invoiceEmission) ? foodPaInvoiceLabel(item.invoiceEmission) : null]),
+  );
 
   const dateValues =
     input.locality === "MA"
@@ -86,7 +113,7 @@ export async function addManualFoodOccurrences(input: ManualFoodInput) {
     prisma.administrativeEntity.findUnique({
       where: { id: input.administrativeEntityId },
     }),
-    input.locality === "PA" || !input.amount?.trim()
+    manualFoodUsesSupplierPrice(input.amount)
       ? resolveFoodUnitPrice(
           input.year,
           input.month,
@@ -100,6 +127,7 @@ export async function addManualFoodOccurrences(input: ManualFoodInput) {
       "Um ou mais colaboradores não estão ativos ou não foram encontrados.",
     );
   if (!entity) throw new FoodBatchValidationError("Fornecedor não encontrado.");
+  // Valor informado pelo usuário (aceita vírgula decimal) ou o configurado; sempre Decimal, nunca float.
   let unitPrice: Prisma.Decimal;
   try {
     unitPrice =
@@ -121,7 +149,10 @@ export async function addManualFoodOccurrences(input: ManualFoodInput) {
         create: { year: input.year, month: input.month },
         update: {},
       });
-      const invoice = input.invoiceEmission?.trim() || null;
+      // MA não usa Emissão NF por colaborador; no PA ela é individual (paInvoiceById).
+      const maInvoice = input.locality === "MA" ? input.invoiceEmission?.trim() || null : null;
+      // Busca lançamentos vigentes que colidem: no MA mesmo colaborador + data no ciclo; no PA lançamentos
+      // MANUAIS do colaborador no lote vigente (filtrados abaixo pela NF).
       const duplicateRows =
         input.locality === "PA"
           ? await tx.foodMealOccurrence.findMany({
@@ -130,7 +161,6 @@ export async function addManualFoodOccurrences(input: ManualFoodInput) {
                 origin: "MANUAL",
                 included: true,
                 deletedAt: null,
-                invoiceEmission: invoice,
                 batch: {
                   competenceId: competence.id,
                   locality: "PA",
@@ -143,6 +173,7 @@ export async function addManualFoodOccurrences(input: ManualFoodInput) {
                 employeeId: true,
                 officialName: true,
                 occurredOn: true,
+                invoiceEmission: true,
               },
             })
           : await tx.foodMealOccurrence.findMany({
@@ -166,8 +197,13 @@ export async function addManualFoodOccurrences(input: ManualFoodInput) {
                 occurredOn: true,
               },
             });
+      // PA: duplicidade = mesmo colaborador com a MESMA Emissão NF já lançada (regra de antes, agora por linha).
+      const paDuplicateRows =
+        input.locality === "PA"
+          ? duplicateRows.filter((row) => row.employeeId && "invoiceEmission" in row && row.invoiceEmission === paInvoiceById.get(row.employeeId))
+          : duplicateRows;
       const duplicateIds = new Set(
-        duplicateRows
+        paDuplicateRows
           .map((row) => row.employeeId)
           .filter((id): id is string => Boolean(id)),
       );
@@ -182,6 +218,7 @@ export async function addManualFoodOccurrences(input: ManualFoodInput) {
                 employee: employeeById.get(item.collaboratorId)!,
                 date: null,
                 quantity: item.quantity,
+                invoice: paInvoiceById.get(item.collaboratorId) ?? null,
               }))
           : buildManualFoodCombinations(
               ids,
@@ -196,12 +233,14 @@ export async function addManualFoodOccurrences(input: ManualFoodInput) {
               employee: employeeById.get(item.employeeId)!,
               date: new Date(`${item.date}T00:00:00.000Z`),
               quantity: 1,
+              invoice: maInvoice,
             }));
-      const duplicateDetails = duplicateRows.map((row) => ({
+      const duplicateDetails = paDuplicateRows.map((row) => ({
         employeeId: row.employeeId,
         name: row.officialName,
         date: row.occurredOn?.toISOString().slice(0, 10) ?? null,
       }));
+      // Tudo duplicado: nada é gravado e a obrigação não muda.
       if (!accepted.length)
         return {
           batchId: duplicateRows[0]?.batchId ?? null,
@@ -213,6 +252,8 @@ export async function addManualFoodOccurrences(input: ManualFoodInput) {
           duplicateDetails,
         };
 
+      // Lote manual vigente do escopo; se não houver, cria nova versão. storageKey/sha256 são sintéticos
+      // (não há arquivo), mas únicos por versão.
       let batch = await tx.foodBatch.findFirst({
         where: {
           competenceId: competence.id,
@@ -257,6 +298,7 @@ export async function addManualFoodOccurrences(input: ManualFoodInput) {
           },
         });
       }
+      // sourceRow continua a numeração existente do lote.
       const source =
         (
           await tx.foodMealOccurrence.aggregate({
@@ -265,8 +307,10 @@ export async function addManualFoodOccurrences(input: ManualFoodInput) {
           })
         )._max.sourceRow ?? 0;
       const restaurantName = entity.tradeName?.trim() || entity.legalName;
+      // Snapshot do rateio (Centro de Custo; Empresa no MA) lido do cadastro/configuração NO SERVIDOR, neste lançamento.
+      const snapshots = await loadFoodRateioSnapshots(tx, input.locality, accepted.map(({ employee }) => employee));
       await tx.foodMealOccurrence.createMany({
-        data: accepted.map(({ employee, date, quantity }, index) => ({
+        data: accepted.map(({ employee, date, quantity, invoice }, index) => ({
           batchId: batch!.id,
           employeeId: employee.id,
           sourceRow: source + index + 1,
@@ -277,6 +321,7 @@ export async function addManualFoodOccurrences(input: ManualFoodInput) {
           officialName: employee.officialName,
           receivedDepartment: employee.department,
           confirmedDepartment: employee.department,
+          ...snapshots.get(employee.id),
           invoiceEmission: invoice,
           restaurantName: input.locality === "PA" ? restaurantName : null,
           validationStatus: "CONFIRMED",
@@ -288,6 +333,7 @@ export async function addManualFoodOccurrences(input: ManualFoodInput) {
         })),
       });
 
+      // Recalcula o rateio do lote inteiro (não só das linhas novas) por colaborador.
       const occurrences = await tx.foodMealOccurrence.findMany({
         where: { batchId: batch.id, included: true, deletedAt: null },
       });
@@ -338,6 +384,7 @@ export async function addManualFoodOccurrences(input: ManualFoodInput) {
         (sum, row) => sum + row.mealQuantity,
         0,
       );
+      // Primeira inclusão no lote cria a obrigação; as seguintes só atualizam o valor bruto.
       let financialRecordId = batch.financialRecordId;
       if (financialRecordId)
         await tx.financialRecord.update({
